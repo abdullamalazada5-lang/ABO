@@ -1,4 +1,4 @@
-name: Build APK v41
+name: Build APK v42
 on: [push, workflow_dispatch]
 
 jobs:
@@ -7,10 +7,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Unzip APK v41 Project
+      - name: Unzip APK v42 Project
         run: |
-          if [ -f "aqarat_roya_v41_apk_project.zip" ]; then
-            ZIP_FILE="aqarat_roya_v41_apk_project.zip"
+          if [ -f "aqarat_roya_v42_apk_project.zip" ]; then
+            ZIP_FILE="aqarat_roya_v42_apk_project.zip"
           else
             ZIP_FILE=$(ls -v *.zip 2>/dev/null | tail -n 1)
           fi
@@ -33,11 +33,11 @@ jobs:
       - name: Build Debug APK
         run: |
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk Aqarat-Roya-v41.apk
-          ls -lh Aqarat-Roya-v41.apk
+          cp app/build/outputs/apk/debug/app-debug.apk Aqarat-Roya-v42.apk
+          ls -lh Aqarat-Roya-v42.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Aqarat-Roya-v41-APK
-          path: Aqarat-Roya-v41.apk
+          name: Aqarat-Roya-v42-APK
+          path: Aqarat-Roya-v42.apk
           if-no-files-found: error
