@@ -29,9 +29,11 @@ jobs:
       - name: Build Debug APK
         run: |
           gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk Aqarat-Roya-v39.apk
+          cp app/build/outputs/apk/debug/app-debug.apk Aqarat-Roya-v40.apk
+          ls -lh Aqarat-Roya-v40.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: Aqarat-Roya-v40-APK
           path: Aqarat-Roya-v40.apk
+          if-no-files-found: error
