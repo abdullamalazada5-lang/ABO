@@ -1,4 +1,4 @@
-name: Build Peyvan Android APK
+ name: Build Peyvan Android APK
 
 on:
   push:
