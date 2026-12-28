@@ -29,14 +29,13 @@ jobs:
           set -e
           mkdir -p www
 
-          # ئەگەر فایلی ZIP بە داخراوی بەرزکرابێتەوە خۆی نوێترینیان دەکاتەوە
-          LATEST_ZIP=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+          # ئەگەر فایلی ZIP هەبوو، بەرزترین وەشانەکەی هەڵدەبژێرێت و دەیکاتەوە
+          LATEST_ZIP=$(ls -v *.zip 2>/dev/null | tail -n 1 || true)
           if [ -n "$LATEST_ZIP" ]; then
             echo "Extracting $LATEST_ZIP..."
             unzip -o "$LATEST_ZIP" -d extracted_zip
           fi
 
-          # سەرەتا لەناو فایلە کراوەکەدا دەگەڕێت، ئەگەر نەبوو لە ڕووی سەرەکی پڕۆژەکەدا
           INDEX_PATH=""
           if [ -d extracted_zip ]; then
             INDEX_PATH=$(find extracted_zip -maxdepth 3 -name "index.html" | head -n 1)
@@ -55,7 +54,8 @@ jobs:
           for f in index.html config.js manifest.json sw.js icon-192.png icon-512.png icon-maskable-512.png; do
             if [ -f "$SRC_DIR/$f" ]; then cp "$SRC_DIR/$f" www/; fi
           done
-          # ئەگەر config.jsی تایبەتی خۆت لە ڕووی سەرەکی هەبوو، بیپارێزێت
+
+          # پاراستنی config.jsـی خۆت ئەگەر لە ڕووی سەرەکی پڕۆژەکەدا کلیلی Firebase یان API تێدابێت
           if [ -f "./config.js" ] && [ "$SRC_DIR" != "." ]; then
             if grep -q '"projectId": "[a-zA-Z0-9]' ./config.js || grep -q '"sharedApiKey": "AIza' ./config.js; then
               cp ./config.js www/config.js
