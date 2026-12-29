@@ -54,7 +54,6 @@ jobs:
             if [ -f "$SRC_DIR/$f" ]; then cp "$SRC_DIR/$f" www/; fi
           done
 
-          # Preserve user's root config.js if configured with Firebase or API key
           if [ -f "./config.js" ] && [ "$SRC_DIR" != "." ]; then
             if grep -q '"projectId": "[a-zA-Z0-9]' ./config.js || grep -qE '"sharedApiKey": "(AIza|AQ\.)' ./config.js; then
               cp ./config.js www/config.js
@@ -76,7 +75,7 @@ jobs:
           EOF
           npx cap add android
 
-      - name: Apply Peyvan Icon, Permissions & Native Download/Print Bridge
+      - name: Apply Peyvan Icon, Permissions, Native TTS & Download/Print Bridge
         run: |
           python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow || true
           python3 - << 'PYEOF'
@@ -125,13 +124,15 @@ jobs:
               for p in perms:
                   if p not in xml:
                       inject.append(f'    <uses-permission android:name="{p}" />')
+              if 'android.intent.action.TTS_SERVICE' not in xml:
+                  inject.append('    <queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>')
               if inject:
                   xml = xml.replace("</manifest>", "\n".join(inject) + "\n</manifest>")
               if 'android:usesCleartextTraffic' not in xml:
                   xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
               with open(manifest_path, "w", encoding="utf-8") as f:
                   f.write(xml)
-              print("AndroidManifest permissions updated successfully.")
+              print("AndroidManifest permissions & TTS queries updated successfully.")
           PYEOF
 
           mkdir -p android/app/src/main/java/com/peyvan/app
@@ -149,6 +150,8 @@ jobs:
           import android.print.PrintAttributes;
           import android.print.PrintManager;
           import android.provider.MediaStore;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
           import android.util.Base64;
           import android.webkit.DownloadListener;
           import android.webkit.JavascriptInterface;
@@ -162,14 +165,20 @@ jobs:
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.OutputStream;
+          import java.util.Locale;
 
           public class MainActivity extends BridgeActivity {
 
               private WebView activePrintWebView;
+              private TextToSpeech nativeTts;
+              private volatile boolean nativeTtsReady = false;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+
+                  initNativeTts();
+
                   if (this.bridge != null && this.bridge.getWebView() != null) {
                       WebView wv = this.bridge.getWebView();
                       wv.addJavascriptInterface(new PeyvanBridge(), "PeyvanNative");
@@ -183,6 +192,65 @@ jobs:
                           }
                       });
                   }
+              }
+
+              private void initNativeTts() {
+                  try {
+                      nativeTts = new TextToSpeech(getApplicationContext(), new TextToSpeech.OnInitListener() {
+                          @Override
+                          public void onInit(int status) {
+                              nativeTtsReady = (status == TextToSpeech.SUCCESS);
+                              if (nativeTtsReady && nativeTts != null) {
+                                  nativeTts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                                      @Override
+                                      public void onStart(String utteranceId) {}
+
+                                      @Override
+                                      public void onDone(final String utteranceId) {
+                                          notifyJsTts("__onNativeTtsDone", utteranceId);
+                                      }
+
+                                      @Override
+                                      public void onError(final String utteranceId) {
+                                          notifyJsTts("__onNativeTtsError", utteranceId);
+                                      }
+                                  });
+                              }
+                          }
+                      });
+                  } catch (Exception e) {
+                      nativeTtsReady = false;
+                  }
+              }
+
+              private void notifyJsTts(final String fnName, final String utteranceId) {
+                  runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              if (bridge != null && bridge.getWebView() != null) {
+                                  String safeId = utteranceId == null ? "" : utteranceId.replace("'", "");
+                                  bridge.getWebView().evaluateJavascript(
+                                      "window." + fnName + " && window." + fnName + "('" + safeId + "')",
+                                      null
+                                  );
+                              }
+                          } catch (Exception ignored) {}
+                      }
+                  });
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (nativeTts != null) {
+                      try {
+                          nativeTts.stop();
+                          nativeTts.shutdown();
+                      } catch (Exception ignored) {}
+                      nativeTts = null;
+                      nativeTtsReady = false;
+                  }
+                  super.onDestroy();
               }
 
               private String cleanFileName(String name, String fallback) {
@@ -214,6 +282,86 @@ jobs:
               }
 
               private class PeyvanBridge {
+
+                  @JavascriptInterface
+                  public boolean isTtsAvailable() {
+                      return nativeTts != null && nativeTtsReady;
+                  }
+
+                  @JavascriptInterface
+                  public String speakText(final String text, final String langHint, final float rate, final String uttId) {
+                      if (nativeTts == null || !nativeTtsReady) {
+                          return "ERR:TTS_NOT_READY";
+                      }
+                      try {
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  try {
+                                      if (nativeTts == null || !nativeTtsReady) return;
+                                      Locale target = new Locale("ar", "SA");
+                                      if ("en".equalsIgnoreCase(langHint)) {
+                                          target = Locale.US;
+                                      } else if ("ckb".equalsIgnoreCase(langHint) || "ku".equalsIgnoreCase(langHint)) {
+                                          Locale ckb = new Locale("ckb");
+                                          if (nativeTts.isLanguageAvailable(ckb) >= TextToSpeech.LANG_AVAILABLE) {
+                                              target = ckb;
+                                          } else {
+                                              Locale ku = new Locale("ku");
+                                              if (nativeTts.isLanguageAvailable(ku) >= TextToSpeech.LANG_AVAILABLE) {
+                                                  target = ku;
+                                              } else {
+                                                  target = new Locale("ar", "SA");
+                                              }
+                                          }
+                                      } else if ("ar".equalsIgnoreCase(langHint)) {
+                                          target = new Locale("ar", "SA");
+                                      } else if ("tr".equalsIgnoreCase(langHint)) {
+                                          target = new Locale("tr", "TR");
+                                      } else if ("fa".equalsIgnoreCase(langHint)) {
+                                          target = new Locale("fa", "IR");
+                                      } else if ("de".equalsIgnoreCase(langHint)) {
+                                          target = Locale.GERMANY;
+                                      } else if ("fr".equalsIgnoreCase(langHint)) {
+                                          target = Locale.FRANCE;
+                                      }
+
+                                      int res = nativeTts.setLanguage(target);
+                                      if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                          int arRes = nativeTts.setLanguage(new Locale("ar"));
+                                          if (arRes == TextToSpeech.LANG_MISSING_DATA || arRes == TextToSpeech.LANG_NOT_SUPPORTED) {
+                                              nativeTts.setLanguage(Locale.getDefault());
+                                          }
+                                      }
+
+                                      float safeRate = (rate >= 0.5f && rate <= 2.5f) ? rate : 1.0f;
+                                      nativeTts.setSpeechRate(safeRate);
+                                      String safeUttId = (uttId != null && !uttId.isEmpty()) ? uttId : "u0";
+                                      Bundle params = new Bundle();
+                                      params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, safeUttId);
+                                      nativeTts.speak(text != null ? text : "", TextToSpeech.QUEUE_FLUSH, params, safeUttId);
+                                  } catch (Exception ignored) {}
+                              }
+                          });
+                          return "OK";
+                      } catch (Exception e) {
+                          return "ERR:" + e.getMessage();
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void stopSpeaking() {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  if (nativeTts != null) {
+                                      nativeTts.stop();
+                                  }
+                              } catch (Exception ignored) {}
+                          }
+                      });
+                  }
 
                   @JavascriptInterface
                   public String saveBase64File(String filename, String mimeType, String base64Data) {
