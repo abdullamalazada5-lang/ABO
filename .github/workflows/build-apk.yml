@@ -75,11 +75,11 @@ jobs:
           EOF
           npx cap add android
 
-      - name: Apply Peyvan Icon, Permissions, Native TTS & Download/Print Bridge
+      - name: Apply Peyvan Icon, Permissions, Foreground Background Service, Native TTS & Download/Print Bridge
         run: |
           python3 -m pip install --quiet --break-system-packages pillow || python3 -m pip install --quiet pillow || true
           python3 - << 'PYEOF'
-          import os, shutil
+          import os, re, shutil
 
           src_icon = "www/icon-512.png" if os.path.exists("www/icon-512.png") else "www/icon-192.png"
           res_dir = "android/app/src/main/res"
@@ -118,7 +118,11 @@ jobs:
                   'android.permission.MODIFY_AUDIO_SETTINGS',
                   'android.permission.READ_MEDIA_IMAGES',
                   'android.permission.READ_EXTERNAL_STORAGE',
-                  'android.permission.WRITE_EXTERNAL_STORAGE'
+                  'android.permission.WRITE_EXTERNAL_STORAGE',
+                  'android.permission.POST_NOTIFICATIONS',
+                  'android.permission.FOREGROUND_SERVICE',
+                  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
+                  'android.permission.WAKE_LOCK'
               ]
               inject = []
               for p in perms:
@@ -130,12 +134,227 @@ jobs:
                   xml = xml.replace("</manifest>", "\n".join(inject) + "\n</manifest>")
               if 'android:usesCleartextTraffic' not in xml:
                   xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+
+              xml = re.sub(r'android:launchMode="[^"]*"', 'android:launchMode="singleTask"', xml)
+              if 'android:alwaysRetainTaskState' not in xml:
+                  xml = xml.replace('android:launchMode="singleTask"', 'android:launchMode="singleTask" android:alwaysRetainTaskState="true"', 1)
+
+              if 'PeyvanBackgroundService' not in xml:
+                  svc_tag = '        <service android:name=".PeyvanBackgroundService" android:enabled="true" android:exported="false" android:foregroundServiceType="dataSync" />\n    </application>'
+                  xml = xml.replace("</application>", svc_tag, 1)
+
               with open(manifest_path, "w", encoding="utf-8") as f:
                   f.write(xml)
-              print("AndroidManifest permissions & TTS queries updated successfully.")
+              print("AndroidManifest updated with Background ForegroundService, Notifications, WakeLock & TTS.")
           PYEOF
 
           mkdir -p android/app/src/main/java/com/peyvan/app
+
+          cat << 'SVCEOF' > android/app/src/main/java/com/peyvan/app/PeyvanBackgroundService.java
+          package com.peyvan.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.os.PowerManager;
+
+          public class PeyvanBackgroundService extends Service {
+
+              public static final String CHANNEL_PROGRESS_ID = "peyvan_bg_progress";
+              public static final String CHANNEL_DONE_ID = "peyvan_bg_done";
+              public static final int ONGOING_NOTIF_ID = 7001;
+              public static final int DONE_NOTIF_ID = 7002;
+
+              public static final String ACTION_START = "com.peyvan.app.BG_START";
+              public static final String ACTION_UPDATE = "com.peyvan.app.BG_UPDATE";
+              public static final String ACTION_STOP = "com.peyvan.app.BG_STOP";
+
+              public static final String EXTRA_TITLE = "extra_title";
+              public static final String EXTRA_SUBTITLE = "extra_subtitle";
+
+              private PowerManager.WakeLock wakeLock;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  ensureChannels(this);
+              }
+
+              public static void ensureChannels(Context ctx) {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm == null) return;
+
+                      NotificationChannel progressCh = new NotificationChannel(
+                          CHANNEL_PROGRESS_ID,
+                          "کارکردنی پەیڤان لە باکگراوند",
+                          NotificationManager.IMPORTANCE_LOW
+                      );
+                      progressCh.setDescription("بەردەوامبوونی گەڕان و وەرگێڕانی قووڵ لە کاتی چوونەدەرەوە لە ئەپ");
+                      progressCh.setShowBadge(false);
+                      nm.createNotificationChannel(progressCh);
+
+                      NotificationChannel doneCh = new NotificationChannel(
+                          CHANNEL_DONE_ID,
+                          "ئاگاداری تەواوبوونی کار لە پەیڤان",
+                          NotificationManager.IMPORTANCE_HIGH
+                      );
+                      doneCh.setDescription("نۆتیفیکەیشن کاتێک گەڕان یان وەرگێڕانەکە ئامادە دەبێت");
+                      doneCh.enableVibration(true);
+                      doneCh.enableLights(true);
+                      nm.createNotificationChannel(doneCh);
+                  }
+              }
+
+              private Notification buildProgressNotification(String title, String subtitle) {
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                  int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      piFlags |= PendingIntent.FLAG_IMMUTABLE;
+                  }
+                  PendingIntent pi = PendingIntent.getActivity(this, 101, openIntent, piFlags);
+
+                  Notification.Builder nb = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                      ? new Notification.Builder(this, CHANNEL_PROGRESS_ID)
+                      : new Notification.Builder(this);
+
+                  nb.setSmallIcon(getApplicationInfo().icon)
+                    .setContentTitle((title != null && !title.trim().isEmpty()) ? title : "پەیڤان — کارکردن لە باکگراوند")
+                    .setContentText((subtitle != null && !subtitle.trim().isEmpty()) ? subtitle : "خەریکی گەڕان و ئامادەکردنە...")
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setProgress(0, 0, true)
+                    .setContentIntent(pi);
+
+                  return nb.build();
+              }
+
+              private void acquireWakeLock() {
+                  try {
+                      if (wakeLock == null) {
+                          PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                          if (pm != null) {
+                              wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Peyvan::BackgroundSearchLock");
+                              wakeLock.setReferenceCounted(false);
+                          }
+                      }
+                      if (wakeLock != null && !wakeLock.isHeld()) {
+                          wakeLock.acquire(20 * 60 * 1000L);
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void releaseWakeLock() {
+                  try {
+                      if (wakeLock != null && wakeLock.isHeld()) {
+                          wakeLock.release();
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  String action = (intent != null && intent.getAction() != null) ? intent.getAction() : ACTION_START;
+
+                  if (ACTION_STOP.equals(action)) {
+                      releaseWakeLock();
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                          stopForeground(STOP_FOREGROUND_REMOVE);
+                      } else {
+                          stopForeground(true);
+                      }
+                      stopSelf();
+                      return START_NOT_STICKY;
+                  }
+
+                  String title = (intent != null) ? intent.getStringExtra(EXTRA_TITLE) : null;
+                  String subtitle = (intent != null) ? intent.getStringExtra(EXTRA_SUBTITLE) : null;
+                  Notification notif = buildProgressNotification(title, subtitle);
+
+                  if (ACTION_START.equals(action)) {
+                      acquireWakeLock();
+                      try {
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              startForeground(ONGOING_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                          } else {
+                              startForeground(ONGOING_NOTIF_ID, notif);
+                          }
+                      } catch (Exception e) {
+                          try {
+                              startForeground(ONGOING_NOTIF_ID, notif);
+                          } catch (Exception ignored) {}
+                      }
+                  } else if (ACTION_UPDATE.equals(action)) {
+                      NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) {
+                          nm.notify(ONGOING_NOTIF_ID, notif);
+                      }
+                  }
+
+                  return START_NOT_STICKY;
+              }
+
+              public static void postCompletionNotification(Context ctx, String title, String message, String tabName) {
+                  try {
+                      ensureChannels(ctx);
+                      Intent openIntent = new Intent(ctx, MainActivity.class);
+                      openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+                      if (tabName != null && !tabName.isEmpty()) {
+                          openIntent.putExtra("open_tab", tabName);
+                      }
+                      int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                          piFlags |= PendingIntent.FLAG_IMMUTABLE;
+                      }
+                      PendingIntent pi = PendingIntent.getActivity(ctx, 202, openIntent, piFlags);
+
+                      Notification.Builder nb = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                          ? new Notification.Builder(ctx, CHANNEL_DONE_ID)
+                          : new Notification.Builder(ctx);
+
+                      String safeTitle = (title != null && !title.trim().isEmpty()) ? title : "✓ کارەکە ئامادەیە — پەیڤان";
+                      String safeMsg = (message != null && !message.trim().isEmpty()) ? message : "گەڕانەکەت تەواو بوو — کلیک بکە بۆ بینین";
+
+                      nb.setSmallIcon(ctx.getApplicationInfo().icon)
+                        .setContentTitle(safeTitle)
+                        .setContentText(safeMsg)
+                        .setStyle(new Notification.BigTextStyle().bigText(safeMsg))
+                        .setAutoCancel(true)
+                        .setDefaults(Notification.DEFAULT_ALL)
+                        .setContentIntent(pi);
+
+                      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                          nb.setPriority(Notification.PRIORITY_HIGH);
+                      }
+
+                      NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm != null) {
+                          nm.notify(DONE_NOTIF_ID, nb.build());
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public void onDestroy() {
+                  releaseWakeLock();
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+          }
+          SVCEOF
+
           cat << 'JAVAEOF' > android/app/src/main/java/com/peyvan/app/MainActivity.java
           package com.peyvan.app;
 
@@ -143,6 +362,8 @@ jobs:
           import android.content.ContentResolver;
           import android.content.ContentValues;
           import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
@@ -169,15 +390,21 @@ jobs:
 
           public class MainActivity extends BridgeActivity {
 
+              private static final int REQ_POST_NOTIFICATIONS = 1042;
+
               private WebView activePrintWebView;
               private TextToSpeech nativeTts;
               private volatile boolean nativeTtsReady = false;
+              private volatile boolean isAppInForeground = true;
+              private volatile boolean bgTaskActive = false;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
 
+                  PeyvanBackgroundService.ensureChannels(this);
                   initNativeTts();
+                  requestNotifPermIfNeeded();
 
                   if (this.bridge != null && this.bridge.getWebView() != null) {
                       WebView wv = this.bridge.getWebView();
@@ -192,6 +419,118 @@ jobs:
                           }
                       });
                   }
+                  handleNotificationOpenIntent(getIntent());
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  handleNotificationOpenIntent(intent);
+              }
+
+              private void handleNotificationOpenIntent(Intent intent) {
+                  if (intent == null) return;
+                  final String tab = intent.getStringExtra("open_tab");
+                  if (tab != null && !tab.trim().isEmpty()) {
+                      intent.removeExtra("open_tab");
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  if (bridge != null && bridge.getWebView() != null) {
+                                      String safeTab = tab.replaceAll("[^a-zA-Z0-9_-]", "");
+                                      bridge.getWebView().evaluateJavascript(
+                                          "window.__onNativeNotificationOpen && window.__onNativeNotificationOpen('" + safeTab + "')",
+                                          null
+                                      );
+                                  }
+                              } catch (Exception ignored) {}
+                          }
+                      });
+                  }
+              }
+
+              @Override
+              public void onResume() {
+                  super.onResume();
+                  isAppInForeground = true;
+                  notifyJsVisibility(true);
+              }
+
+              @Override
+              public void onPause() {
+                  isAppInForeground = false;
+                  notifyJsVisibility(false);
+                  super.onPause();
+                  keepWebViewAliveIfWorking();
+              }
+
+              @Override
+              public void onStop() {
+                  isAppInForeground = false;
+                  super.onStop();
+                  keepWebViewAliveIfWorking();
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (bgTaskActive) {
+                      Toast.makeText(this, "پەیڤان لە باکگراوند بەردەوامە — کاتێک تەواو بوو نۆتیفیکەیشنت بۆ دێت", Toast.LENGTH_SHORT).show();
+                      moveTaskToBack(true);
+                      return;
+                  }
+                  super.onBackPressed();
+              }
+
+              private void keepWebViewAliveIfWorking() {
+                  if (bgTaskActive && this.bridge != null && this.bridge.getWebView() != null) {
+                      try {
+                          WebView wv = this.bridge.getWebView();
+                          wv.onResume();
+                          wv.resumeTimers();
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void notifyJsVisibility(final boolean fg) {
+                  runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              if (bridge != null && bridge.getWebView() != null) {
+                                  bridge.getWebView().evaluateJavascript(
+                                      "window.__onAppVisibilityChange && window.__onAppVisibilityChange(" + (fg ? "true" : "false") + ")",
+                                      null
+                                  );
+                              }
+                          } catch (Exception ignored) {}
+                      }
+                  });
+              }
+
+              private void requestNotifPermIfNeeded() {
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      try {
+                          if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                              requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_POST_NOTIFICATIONS);
+                          }
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private void startOrUpdateBgService(String action, String title, String subtitle) {
+                  try {
+                      Intent svc = new Intent(this, PeyvanBackgroundService.class);
+                      svc.setAction(action);
+                      if (title != null) svc.putExtra(PeyvanBackgroundService.EXTRA_TITLE, title);
+                      if (subtitle != null) svc.putExtra(PeyvanBackgroundService.EXTRA_SUBTITLE, subtitle);
+                      if (PeyvanBackgroundService.ACTION_START.equals(action) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          startForegroundService(svc);
+                      } else {
+                          startService(svc);
+                      }
+                  } catch (Exception ignored) {}
               }
 
               private void initNativeTts() {
@@ -242,6 +581,8 @@ jobs:
 
               @Override
               public void onDestroy() {
+                  bgTaskActive = false;
+                  startOrUpdateBgService(PeyvanBackgroundService.ACTION_STOP, null, null);
                   if (nativeTts != null) {
                       try {
                           nativeTts.stop();
@@ -282,6 +623,69 @@ jobs:
               }
 
               private class PeyvanBridge {
+
+                  @JavascriptInterface
+                  public void requestNotificationPermission() {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              requestNotifPermIfNeeded();
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public boolean isInBackground() {
+                      return !isAppInForeground;
+                  }
+
+                  @JavascriptInterface
+                  public void startBackgroundTask(final String title, final String subtitle) {
+                      bgTaskActive = true;
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              startOrUpdateBgService(PeyvanBackgroundService.ACTION_START, title, subtitle);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void updateBackgroundTask(final String title, final String subtitle) {
+                      if (!bgTaskActive) return;
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              startOrUpdateBgService(PeyvanBackgroundService.ACTION_UPDATE, title, subtitle);
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void finishBackgroundTask(final String title, final String message, final boolean isSuccess, final String tabName) {
+                      bgTaskActive = false;
+                      final boolean wasBg = !isAppInForeground;
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              startOrUpdateBgService(PeyvanBackgroundService.ACTION_STOP, null, null);
+                              if (wasBg) {
+                                  PeyvanBackgroundService.postCompletionNotification(MainActivity.this, title, message, tabName);
+                              }
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void cancelBackgroundTask() {
+                      bgTaskActive = false;
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              startOrUpdateBgService(PeyvanBackgroundService.ACTION_STOP, null, null);
+                          }
+                      });
+                  }
 
                   @JavascriptInterface
                   public boolean isTtsAvailable() {
